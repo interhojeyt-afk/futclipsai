@@ -16,6 +16,7 @@ concurrency:
 jobs:
   poll-telegram:
     runs-on: ubuntu-latest
+
     steps:
       - name: Baixar o repositorio
         uses: actions/checkout@v4
@@ -32,12 +33,14 @@ jobs:
 
       - name: Salvar o ponto de leitura
         run: |
-          if git diff --quiet -- state/offset.json; then
-            echo "Nenhuma nova mensagem para salvar."
+          git add state/offset.json
+
+          if git diff --cached --quiet; then
+            echo "Nenhuma alteracao para salvar."
             exit 0
           fi
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+users.noreply.github.com"
-          git add state/offset.json
           git commit -m "Atualiza leitura do bot Telegram"
           git push
