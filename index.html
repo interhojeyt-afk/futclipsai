@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#101114">
+  <meta name="description" content="FutClips AI — central de criação de cortes de futebol.">
+  <title>FutClips AI</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    :root{color-scheme:dark;--bg:#101114;--panel:#191b20;--panel2:#20232a;--line:#30333c;--text:#f4f4f5;--muted:#a3a6b0;--red:#d9273e;--red2:#a9152a;--green:#35c58a;--radius:20px}
+    *{box-sizing:border-box}
+    body{margin:0;background:radial-gradient(ellipse at 85% -10%,rgba(217,39,62,.22),transparent 35%),var(--bg);color:var(--text);font:15px/1.45 Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;min-height:100vh}
+    .wrap{width:min(100%,620px);margin:0 auto;padding:18px 16px calc(32px + env(safe-area-inset-bottom))}
+    header{display:flex;align-items:center;justify-content:space-between;margin:4px 0 24px}
+    .brand{display:flex;align-items:center;gap:11px}
+    .logo{width:43px;height:43px;border-radius:14px;background:linear-gradient(145deg,#f04457,#9d1027);display:grid;place-items:center;box-shadow:0 8px 24px #d9273e35}
+    .logo svg{width:25px;height:25px}
+    .brand-name{font-weight:850;letter-spacing:-.55px;font-size:19px}
+    .brand-name span{color:#ff596c}
+    .tagline{font-size:11px;color:var(--muted);margin-top:1px;letter-spacing:.35px}
+    .status{display:flex;align-items:center;gap:6px;background:#192720;border:1px solid #28513f;color:#91e2bc;border-radius:999px;padding:7px 10px;font-size:11px;font-weight:700}
+    .dot{width:6px;height:6px;border-radius:50%;background:var(--green);box-shadow:0 0 0 4px #35c58a20}
+    .hero{margin-bottom:20px}
+    .eyebrow{font-size:11px;text-transform:uppercase;letter-spacing:1.5px;color:#ff697a;font-weight:800;margin-bottom:8px}
+    h1{font-size:30px;line-height:1.08;letter-spacing:-1.1px;margin:0 0 9px;font-weight:850}
+    .sub{color:var(--muted);font-size:13px;margin:0;max-width:440px}
+    .card{background:linear-gradient(180deg,#1c1e24,#17191e);border:1px solid var(--line);border-radius:var(--radius);padding:17px;margin:14px 0;box-shadow:0 12px 32px #00000019}
+    .section-title{display:flex;align-items:center;gap:9px;font-weight:800;font-size:15px;margin:0 0 14px}
+    .num{width:25px;height:25px;border-radius:8px;display:grid;place-items:center;background:#3a1a23;color:#ff7180;font-size:12px;font-weight:900}
+    label{display:block;font-size:12px;font-weight:700;color:#d6d7dc;margin:0 0 8px}
+    input[type=url]{width:100%;height:48px;border-radius:12px;border:1px solid #3a3d46;background:#111318;color:var(--text);padding:0 13px;font:inherit;font-size:13px;outline:none}
+    input[type=url]:focus{border-color:#e74459;box-shadow:0 0 0 3px #e744591c}
+    input::placeholder{color:#777b86}
+    .hint{color:#888d98;font-size:11px;margin-top:8px}
+    .modes{display:grid;grid-template-columns:1fr 1fr;gap:9px}
+    .mode{border:1px solid #393c45;border-radius:13px;background:#14161b;color:var(--text);padding:12px 11px;text-align:left;cursor:pointer;min-height:71px;transition:.15s}
+    .mode strong{display:block;font-size:13px;margin-bottom:3px}
+    .mode small{color:var(--muted);font-size:10px;line-height:1.35;display:block}
+    .mode.active{border-color:#e74459;background:linear-gradient(145deg,#351922,#20171c);box-shadow:inset 0 0 0 1px #e7445930}
+    .mode .symbol{font-size:17px;display:block;margin-bottom:5px}
+    .primary{width:100%;border:0;border-radius:13px;background:linear-gradient(100deg,#e53a50,#b8142d);color:white;font-size:14px;font-weight:850;letter-spacing:.15px;padding:15px 16px;margin-top:15px;cursor:pointer;box-shadow:0 9px 22px #d9273e30}
+    .primary:active{transform:translateY(1px)}
+    .note{display:flex;gap:9px;color:#aeb1ba;font-size:11px;line-height:1.4;margin-top:12px}
+    .note svg{flex:none;margin-top:1px}
+    .results{display:none;margin-top:17px}
+    .results.show{display:block;animation:fade .22s ease}
+    @keyframes fade{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:none}}
+    .demo-label{color:#ffcf78;background:#3a2d17;border:1px solid #5a4621;border-radius:7px;padding:4px 7px;font-size:9px;text-transform:uppercase;font-weight:850;letter-spacing:.7px}
+    .result-head{display:flex;align-items:center;justify-content:space-between;margin:0 0 11px}
+    .clip{display:flex;gap:11px;align-items:flex-start;padding:12px;border:1px solid #343741;background:#15171c;border-radius:13px;margin:9px 0;cursor:pointer}
+    .clip.selected{border-color:#e74459;background:#28191f}
+    .play{width:35px;height:35px;flex:none;border-radius:11px;display:grid;place-items:center;background:#35202a;color:#ff7584}
+    .clip-info{min-width:0;flex:1}
+    .clip-title{font-size:13px;font-weight:800;margin:0 0 3px}
+    .clip-meta{font-size:10px;color:var(--muted);margin-bottom:5px}
+    .clip-desc{font-size:11px;color:#c4c6cc;margin:0}
+    .pick{color:#ff8794;font-size:10px;font-weight:800;white-space:nowrap;margin-top:2px}
+    .template{overflow:hidden;border:1px solid #393c45;border-radius:15px;margin-top:13px;background:#121419}
+    .template-top{padding:9px 11px;display:flex;justify-content:space-between;font-size:10px;color:#c7c9d0;font-weight:800;letter-spacing:.7px}
+    .video-placeholder{height:145px;background:linear-gradient(135deg,#343942,#15171d);display:grid;place-items:center;position:relative;overflow:hidden}
+    .video-placeholder:before{content:"";position:absolute;width:210px;height:210px;border:1px solid #ffffff12;border-radius:50%;box-shadow:0 0 0 25px #ffffff08,0 0 0 50px #ffffff05}
+    .video-placeholder .playbig{width:45px;height:45px;border:1px solid #ffffff44;border-radius:50%;display:grid;place-items:center;background:#0005;z-index:1}
+    .caption-sample{position:absolute;bottom:12px;left:8px;right:8px;text-align:center;font-size:13px;font-weight:900;text-shadow:0 2px 5px #000}
+    .cta{background:linear-gradient(130deg,#d9273e,#931126);text-align:center;padding:17px 12px 15px}
+    .cta strong{display:block;font-size:19px;line-height:1.1;font-weight:950;letter-spacing:-.5px}
+    .cta span{display:block;margin-top:6px;font-size:10px;letter-spacing:1.1px;font-weight:800;color:#ffe4e7}
+    .footer{color:#777b85;font-size:10px;text-align:center;padding:16px 8px 0}
+    .toast{display:none;margin-top:12px;background:#2a2117;color:#f5d59b;border:1px solid #5a4526;border-radius:11px;padding:11px 12px;font-size:11px}
+    .toast.show{display:block}
+    @media(min-width:520px){.wrap{padding-top:26px}.card{padding:20px}h1{font-size:35px}.video-placeholder{height:175px}}
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <header>
+      <div class="brand">
+        <div class="logo" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><path d="M12 2.7 19.6 7v10L12 21.3 4.4 17V7L12 2.7Z" stroke="white" stroke-width="1.7"/><path d="m8.2 9.2 3.8-2.1 3.8 2.1v5.6L12 17l-3.8-2.2V9.2Z" stroke="white" stroke-width="1.5"/><path d="m8.2 9.2 3.8 2.2 3.8-2.2M12 11.4V17" stroke="white" stroke-width="1.3"/></svg></div>
+        <div><div class="brand-name">FUT<span>CLIPS</span> AI</div><div class="tagline">FUTEBOL EM CONTEÚDO</div></div>
+      </div>
+      <div class="status"><i class="dot"></i> PAINEL BETA</div>
+    </header>
+
+    <section class="hero">
+      <div class="eyebrow">Sua bancada de edição</div>
+      <h1>Transforme momentos<br>em cortes.</h1>
+      <p class="sub">Envie um link, encontre os melhores momentos e prepare vídeos curtos para sua página.</p>
+    </section>
+
+    <section class="card" aria-labelledby="step1">
+      <h2 class="section-title" id="step1"><span class="num">1</span> Adicionar vídeo</h2>
+      <label for="videoUrl">LINK DO VÍDEO</label>
+      <input id="videoUrl" type="url" placeholder="Cole aqui o link autorizado do vídeo" autocomplete="url" inputmode="url">
+      <p class="hint">Use um link de vídeo que você tenha autorização para utilizar e processar.</p>
+      <button class="primary" id="analyzeBtn" type="button">PREPARAR ANÁLISE <span aria-hidden="true">→</span></button>
+      <div class="toast" id="toast" role="status"></div>
+    </section>
+
+    <section class="card" aria-labelledby="step2">
+      <h2 class="section-title" id="step2"><span class="num">2</span> Tipo de conteúdo</h2>
+      <div class="modes" role="group" aria-label="Tipo de conteúdo">
+        <button class="mode active" data-mode="inter" type="button" aria-pressed="true"><span class="symbol">🔴</span><strong>Internacional</strong><small>Prioridade para notícias e debates do Inter.</small></button>
+        <button class="mode" data-mode="geral" type="button" aria-pressed="false"><span class="symbol">⚽</span><strong>Futebol geral</strong><small>Clubes, jogadores, técnicos e competições.</small></button>
+      </div>
+      <div class="note"><span>ⓘ</span><span>A escolha define o foco da análise. Você poderá mudar de categoria a cada novo vídeo.</span></div>
+    </section>
+
+    <section class="card results" id="results" aria-live="polite">
+      <div class="result-head"><h2 class="section-title" style="margin:0"><span class="num">3</span> Escolher momento</h2><span class="demo-label">Prévia demonstrativa</span></div>
+      <p class="hint" style="margin:0 0 12px">Estes exemplos mostram como as sugestões aparecerão. A análise real será conectada numa próxima etapa.</p>
+      <button class="clip" type="button" data-clip="1"><span class="play">▶</span><span class="clip-info"><span class="clip-title">Uma opinião que chama atenção</span><span class="clip-meta">00:42 – 01:15 · 33 segundos</span><span class="clip-desc">Exemplo de sugestão de corte com início e fim definidos.</span></span><span class="pick">ESCOLHER</span></button>
+      <button class="clip" type="button" data-clip="2"><span class="play">▶</span><span class="clip-info"><span class="clip-title">Uma análise sobre o time</span><span class="clip-meta">03:12 – 03:47 · 35 segundos</span><span class="clip-desc">Exemplo de trecho contextualizado para vídeo curto.</span></span><span class="pick">ESCOLHER</span></button>
+      <button class="clip" type="button" data-clip="3"><span class="play">▶</span><span class="clip-info"><span class="clip-title">Um debate sobre o futebol</span><span class="clip-meta">07:20 – 07:54 · 34 segundos</span><span class="clip-desc">Exemplo de momento que pode render comentários.</span></span><span class="pick">ESCOLHER</span></button>
+      <div id="chosen" style="display:none;margin-top:14px">
+        <div class="result-head"><strong style="font-size:13px">Prévia do modelo visual</strong><span class="demo-label">Layout vertical</span></div>
+        <div class="template">
+          <div class="template-top"><span>FUTCLIPS AI</span><span>FUTEBOL • OPINIÃO</span></div>
+          <div class="video-placeholder"><div class="playbig">▶</div><div class="caption-sample">LEGENDA DO VÍDEO AQUI</div></div>
+          <div class="cta"><strong>AJUDE A CHEGAR A 10 MIL!</strong><span>SIGA A PÁGINA ❤️</span></div>
+        </div>
+        <div class="note"><span>✓</span><span>Você escolheu um exemplo. O envio do link, a análise verdadeira e a renderização ainda serão conectados.</span></div>
+      </div>
+    </section>
+
+    <div class="footer">FUTCLIPS AI · PROTÓTIPO INICIAL · NÃO PUBLICA NADA AUTOMATICAMENTE</div>
+  </main>
+  <script>
+    (function(){
+      const tg = window.Telegram && window.Telegram.WebApp;
+      if(tg){ tg.ready(); tg.expand(); }
+      const modeButtons = Array.from(document.querySelectorAll('.mode'));
+      modeButtons.forEach(btn=>btn.addEventListener('click',()=>{
+        modeButtons.forEach(item=>{const active=item===btn;item.classList.toggle('active',active);item.setAttribute('aria-pressed',String(active));});
+      }));
+      const analyze=document.getElementById('analyzeBtn');
+      const url=document.getElementById('videoUrl');
+      const toast=document.getElementById('toast');
+      const results=document.getElementById('results');
+      analyze.addEventListener('click',()=>{
+        const value=url.value.trim();
+        if(!value){toast.textContent='Cole primeiro um link de vídeo autorizado.';toast.classList.add('show');url.focus();return;}
+        try{const parsed=new URL(value);if(!['http:','https:'].includes(parsed.protocol))throw new Error('protocol');}
+        catch(e){toast.textContent='Esse link não parece estar correto. Confira o endereço e tente novamente.';toast.classList.add('show');return;}
+        toast.textContent='Interface em modo de demonstração: a conexão com a IA será adicionada na próxima etapa.';toast.classList.add('show');
+        results.classList.add('show');
+        results.scrollIntoView({behavior:'smooth',block:'start'});
+      });
+      document.querySelectorAll('.clip').forEach(btn=>btn.addEventListener('click',()=>{
+        document.querySelectorAll('.clip').forEach(item=>item.classList.remove('selected'));
+        btn.classList.add('selected');
+        document.getElementById('chosen').style.display='block';
+        document.getElementById('chosen').scrollIntoView({behavior:'smooth',block:'nearest'});
+      }));
+    })();
+  </script>
+</body>
+</html>
