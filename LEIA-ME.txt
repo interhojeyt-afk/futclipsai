@@ -1,0 +1,13 @@
+FutClipsAI - primeira versao do backend Telegram
+
+Arquivos:
+- bot.js: consulta novas mensagens e responde aos comandos /start, /help, /novo, /modo e /cancelar.
+- .github/workflows/telegram-bot.yml: executa o bot a cada 5 minutos e tambem permite execucao manual.
+- state/offset.json: guarda a ultima mensagem processada para evitar respostas duplicadas.
+
+IMPORTANTE:
+1. Nunca coloque o token do Telegram dentro de bot.js ou de outro arquivo do repositorio.
+2. No GitHub, crie um secret chamado BOT_TOKEN com o token atual do bot.
+3. O repositorio precisa ser PUBLICO para usar gratuitamente os runners padrao do GitHub Actions sem consumir minutos pagos.
+4. O bot consulta o Telegram a cada 5 minutos, entao as respostas podem demorar alguns minutos.
+5. A analise por IA e a edicao de video ainda nao estao conectadas nesta primeira etapa.
