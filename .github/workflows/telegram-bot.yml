@@ -1,0 +1,43 @@
+
+name: FutClipsAI Telegram Bot
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: futclipsai-telegram-poller
+  cancel-in-progress: false
+
+jobs:
+  poll-telegram:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Baixar o repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Verificar mensagens do Telegram
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+        run: node bot.js
+
+      - name: Salvar o ponto de leitura
+        run: |
+          if git diff --quiet -- state/offset.json; then
+            echo "Nenhuma nova mensagem para salvar."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+users.noreply.github.com"
+          git add state/offset.json
+          git commit -m "Atualiza leitura do bot Telegram"
+          git push
