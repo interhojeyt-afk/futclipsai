@@ -79,12 +79,17 @@ async function sendMessage(chatId, text, replyMarkup) {
   await telegram('sendMessage', body);
 }
 
+// Usamos botoes de resposta normais: eles enviam uma mensagem de texto.
+// Assim, nao dependemos da confirmacao rapida de callback_query.
 async function showModeChoices(chatId) {
-  await sendMessage(chatId, 'Qual tipo de conteúdo você quer preparar?', {
-    inline_keyboard: [
-      [{ text: '🔴 Internacional', callback_data: 'mode:inter' }],
-      [{ text: '⚽ Futebol geral', callback_data: 'mode:geral' }],
+  await sendMessage(chatId, 'Qual tipo de conteúdo você quer preparar? Toque em uma das opções:', {
+    keyboard: [
+      [{ text: '🔴 Internacional' }],
+      [{ text: '⚽ Futebol geral' }],
     ],
+    resize_keyboard: true,
+    one_time_keyboard: true,
+    input_field_placeholder: 'Escolha uma categoria',
   });
 }
 
@@ -101,12 +106,33 @@ function isHttpUrl(text) {
   }
 }
 
+function selectedMode(text) {
+  const normalized = String(text || '')
+    .replace(/^[^\p{L}\p{N}]+/u, '')
+    .trim()
+    .toLowerCase();
+  if (normalized === 'internacional') return 'inter';
+  if (normalized === 'futebol geral') return 'geral';
+  return null;
+}
+
+async function acceptMode(chatId, mode, session) {
+  session.mode = mode;
+  session.stage = 'awaiting_link';
+  await sendMessage(chatId, [
+    `✅ Categoria selecionada: ${mode === 'inter' ? 'Internacional' : 'Futebol geral'}.`,
+    '',
+    'Agora envie o link do vídeo que você tem autorização para utilizar e processar.',
+    '',
+    'Para cancelar, envie /cancelar.',
+  ].join('\n'), { remove_keyboard: true });
+}
+
 async function handleMessage(message, sessions) {
   if (!message.chat || message.chat.type !== 'private' || !message.text) return false;
   const chatId = String(message.chat.id);
   const text = message.text.trim();
   const command = commandOf(text);
-  let changed = false;
 
   if (command === '/start') {
     await sendMessage(message.chat.id, [
@@ -151,7 +177,7 @@ async function handleMessage(message, sessions) {
   if (command === '/cancelar') {
     if (sessions[chatId]) {
       delete sessions[chatId];
-      await sendMessage(message.chat.id, 'Pedido cancelado. Quando quiser começar novamente, envie /novo.');
+      await sendMessage(message.chat.id, 'Pedido cancelado. Quando quiser começar novamente, envie /novo.', { remove_keyboard: true });
       return true;
     }
     await sendMessage(message.chat.id, 'Não há nenhum pedido em andamento. Envie /novo para começar.');
@@ -159,6 +185,16 @@ async function handleMessage(message, sessions) {
   }
 
   const session = sessions[chatId];
+  if (session && session.stage === 'choosing_mode') {
+    const mode = selectedMode(text);
+    if (!mode) {
+      await showModeChoices(message.chat.id);
+      return false;
+    }
+    await acceptMode(message.chat.id, mode, session);
+    return true;
+  }
+
   if (session && session.stage === 'awaiting_link') {
     if (!isHttpUrl(text)) {
       await sendMessage(message.chat.id, 'Esse link não parece válido. Envie um endereço começando com https:// ou http://. Para cancelar, use /cancelar.');
@@ -191,36 +227,37 @@ async function handleMessage(message, sessions) {
   }
 
   await sendMessage(message.chat.id, 'Não entendi essa mensagem. Envie /novo para começar ou /help para ver os comandos.');
-  return changed;
+  return false;
 }
 
 async function handleCallback(callback, sessions) {
-  await telegram('answerCallbackQuery', { callback_query_id: callback.id });
+  // Cliques antigos podem chegar depois do intervalo de consulta.
+  // A confirmacao visual pode expirar, mas ainda tentamos processar a escolha.
+  try {
+    await telegram('answerCallbackQuery', { callback_query_id: callback.id });
+  } catch (error) {
+    const message = String(error && error.message || error);
+    if (!message.toLowerCase().includes('query is too old')) throw error;
+    console.log('Callback antigo: confirmacao visual expirada; processando a escolha mesmo assim.');
+  }
+
   if (!callback.message || !callback.message.chat || callback.message.chat.type !== 'private') return false;
   const chatId = String(callback.message.chat.id);
-  const current = sessions[chatId];
-  if (!current || current.stage !== 'choosing_mode') {
+  const session = sessions[chatId];
+  if (!session || session.stage !== 'choosing_mode') {
     await sendMessage(callback.message.chat.id, 'Essa escolha expirou. Envie /novo para começar novamente.');
     return false;
   }
 
   if (callback.data === 'mode:inter') {
-    current.mode = 'inter';
-  } else if (callback.data === 'mode:geral') {
-    current.mode = 'geral';
-  } else {
-    return false;
+    await acceptMode(callback.message.chat.id, 'inter', session);
+    return true;
   }
-
-  current.stage = 'awaiting_link';
-  await sendMessage(callback.message.chat.id, [
-    `✅ Categoria selecionada: ${current.mode === 'inter' ? 'Internacional' : 'Futebol geral'}.`,
-    '',
-    'Agora envie o link do vídeo autorizado que deseja preparar.',
-    '',
-    'Para cancelar, envie /cancelar.',
-  ].join('\n'));
-  return true;
+  if (callback.data === 'mode:geral') {
+    await acceptMode(callback.message.chat.id, 'geral', session);
+    return true;
+  }
+  return false;
 }
 
 async function main() {
