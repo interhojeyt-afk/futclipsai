@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Transcreve narração de vídeo com Faster-Whisper e imprime JSON no stdout."""
+"""Transcreve toda a fala de um vídeo com Faster-Whisper e imprime JSON."""
 
 import json
+import logging
 import os
 import sys
-import logging
 
 
 def main() -> int:
@@ -43,18 +43,24 @@ def main() -> int:
             language="pt",
             task="transcribe",
             beam_size=5,
+            best_of=5,
             word_timestamps=True,
-            vad_filter=True,
-            condition_on_previous_text=False,
+            # Desativado para não descartar falas mais baixas ou pausadas.
+            vad_filter=False,
+            condition_on_previous_text=True,
             initial_prompt=(
-                "Narração esportiva de futebol em português brasileiro. "
-                "Vocabulário: gol, golaço, pênalti, escanteio, impedimento, "
-                "defesa, goleiro, finalização, drible, falta e cartão."
+                "Português brasileiro falado em conversa, comentário, entrevista ou opinião. "
+                "Preserve nomes próprios, gírias, marcas, patrocinadores e expressões coloquiais. "
+                "O áudio pode conter publicidade seguida do assunto principal."
             ),
         )
 
         output_segments = []
         for segment in segments_iter:
+            text = str(segment.text or "").strip()
+            if not text:
+                continue
+
             words = []
             for word in (segment.words or []):
                 if word.start is None or word.end is None:
@@ -68,17 +74,23 @@ def main() -> int:
             output_segments.append({
                 "start": round(float(segment.start), 3),
                 "end": round(float(segment.end), 3),
-                "text": str(segment.text).strip(),
+                "text": text,
                 "words": words,
             })
 
         result = {
             "language": getattr(info, "language", None),
-            "language_probability": round(float(getattr(info, "language_probability", 0.0) or 0.0), 4),
+            "language_probability": round(
+                float(getattr(info, "language_probability", 0.0) or 0.0), 4
+            ),
             "segments": output_segments,
+            "segment_count": len(output_segments),
+            "transcript_start": output_segments[0]["start"] if output_segments else None,
+            "transcript_end": output_segments[-1]["end"] if output_segments else None,
         }
         print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
         return 0
+
     except Exception as exc:
         print(f"Erro durante a transcrição Faster-Whisper: {exc}", file=sys.stderr)
         return 4
