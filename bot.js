@@ -19,6 +19,7 @@ const offsetPath = path.join(stateDir, 'offset.json');
 const sessionsPath = path.join(stateDir, 'sessions.enc');
 const MAX_VIDEO_SIZE = 20 * 1024 * 1024;
 const MAX_VIDEO_DURATION = 15 * 60;
+const WHISPER_TIMEOUT = 20 * 60 * 1000;
 
 fs.mkdirSync(stateDir, { recursive: true });
 
@@ -184,7 +185,7 @@ async function runCommand(command, args, timeout = 120000) {
   return execFileAsync(command, args, {
     encoding: 'utf8',
     timeout,
-    maxBuffer: 12 * 1024 * 1024,
+    maxBuffer: 20 * 1024 * 1024,
     windowsHide: true,
   });
 }
@@ -195,9 +196,8 @@ async function ensureFFmpeg() {
     await runCommand('ffprobe', ['-version'], 10000);
     return;
   } catch {
-    console.log('FFmpeg não encontrado. Instalando apenas nesta execução de análise...');
+    console.log('FFmpeg não encontrado. Tentando instalar nesta execução...');
   }
-
   await runCommand('sudo', ['apt-get', 'update', '-qq'], 180000);
   await runCommand('sudo', ['apt-get', 'install', '-y', '-qq', 'ffmpeg'], 240000);
   await runCommand('ffmpeg', ['-version'], 10000);
@@ -210,7 +210,6 @@ async function downloadTelegramFile(fileId) {
   if (file.file_size && file.file_size > MAX_VIDEO_SIZE) {
     throw new Error('O vídeo ultrapassa o limite de 20 MB para download pela API padrão do Telegram.');
   }
-
   const url = `https://api.telegram.org/file/bot${token}/${file.file_path}`;
   const response = await fetch(url, { signal: AbortSignal.timeout(60000) });
   if (!response.ok) throw new Error(`Não consegui baixar o arquivo do Telegram (${response.status}).`);
@@ -264,19 +263,78 @@ async function getSceneChanges(inputPath) {
   return times;
 }
 
-function buildCandidates(audioLevels, sceneTimes, duration) {
+async function transcribeWithFasterWhisper(inputPath) {
+  const scriptPath = path.join(__dirname, 'transcribe.py');
+  if (!fs.existsSync(scriptPath)) {
+    throw new Error('O arquivo transcribe.py não foi encontrado no repositório.');
+  }
+  const { stdout } = await runCommand('python', [scriptPath, inputPath], WHISPER_TIMEOUT);
+  let result;
+  try {
+    result = JSON.parse(stdout);
+  } catch {
+    throw new Error('O Faster-Whisper não retornou um resultado JSON válido.');
+  }
+  if (!result || !Array.isArray(result.segments)) {
+    throw new Error('O resultado da transcrição está incompleto.');
+  }
+  return result;
+}
+
+function normalizeSpeech(text) {
+  return String(text || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/ç/g, 'c');
+}
+
+function transcriptEvents(transcriptSegments) {
+  const rules = [
+    { pattern: /\b(gol|gols|golaco|marcou|balancou as redes|go+l+)\b/i, label: 'narração que pode indicar gol', score: 10 },
+    { pattern: /\b(defendeu|defesa|defesaca|espalmou|salvou|pegou|milagre do goleiro)\b/i, label: 'narração que pode indicar defesa', score: 7 },
+    { pattern: /\b(penalti|penalidade maxima|cartao vermelho|expulsao|expulso)\b/i, label: 'narração de possível lance decisivo', score: 8 },
+    { pattern: /\b(na trave|trave|finalizou|chutou|cabeceou|finalizacao perigosa)\b/i, label: 'narração de possível finalização', score: 5 },
+    { pattern: /\b(driblou|caneta|passou pelo marcador|cortou para dentro)\b/i, label: 'narração de possível jogada individual', score: 4 },
+    { pattern: /\b(impedimento|impedido|escanteio|falta perigosa)\b/i, label: 'narração de lance de bola parada', score: 3 },
+  ];
+
+  const events = [];
+  for (const segment of transcriptSegments || []) {
+    const originalText = String(segment.text || '');
+    const cleanText = normalizeSpeech(originalText);
+    if (!cleanText) continue;
+
+    for (const rule of rules) {
+      const match = rule.pattern.exec(cleanText);
+      if (!match) continue;
+
+      let time = (Number(segment.start) + Number(segment.end)) / 2;
+      if (Array.isArray(segment.words) && segment.words.length) {
+        const wordIndex = cleanText.slice(0, match.index).trim().split(/\s+/).filter(Boolean).length;
+        const word = segment.words[Math.min(wordIndex, segment.words.length - 1)];
+        if (word && Number.isFinite(Number(word.start))) time = Number(word.start);
+      }
+      if (Number.isFinite(time)) {
+        events.push({ time, reason: rule.label, score: rule.score });
+      }
+    }
+  }
+  return events;
+}
+
+function buildCandidates(audioLevels, sceneTimes, duration, transcriptSegments = []) {
   const events = [];
 
   if (audioLevels.length >= 3) {
     const baseline = median(audioLevels.map(item => item.level));
-    const smooth = audioLevels.map((item, index) => {
+    const smooth = audioLevels.map(item => {
       const neighbors = audioLevels.filter(other => Math.abs(other.time - item.time) <= 1.5);
       const average = neighbors.reduce((sum, other) => sum + other.level, 0) / neighbors.length;
       return { time: item.time, level: average, score: average - baseline };
     });
 
-    for (let i = 0; i < smooth.length; i++) {
-      const item = smooth[i];
+    for (const item of smooth) {
       if (item.time < 2 || item.time > duration - 2 || item.score < 2.5) continue;
       const nearby = smooth.filter(other => Math.abs(other.time - item.time) <= 3.5);
       if (nearby.some(other => other.time !== item.time && other.level > item.level)) continue;
@@ -285,13 +343,17 @@ function buildCandidates(audioLevels, sceneTimes, duration) {
   }
 
   for (const time of sceneTimes) {
-    if (time < 2 || time > duration - 2) continue;
-    events.push({ time, reason: 'mudança visual', score: 2 });
+    if (time >= 2 && time <= duration - 2) {
+      events.push({ time, reason: 'mudança visual', score: 2 });
+    }
   }
 
+  events.push(...transcriptEvents(transcriptSegments));
   events.sort((a, b) => b.score - a.score);
+
   const merged = [];
   for (const event of events) {
+    if (event.time < 2 || event.time > duration - 2) continue;
     const match = merged.find(item => Math.abs(item.time - event.time) <= 7);
     if (match) {
       if (!match.reasons.includes(event.reason)) match.reasons.push(event.reason);
@@ -304,20 +366,16 @@ function buildCandidates(audioLevels, sceneTimes, duration) {
   merged.sort((a, b) => b.score - a.score);
   const selected = [];
   for (const event of merged) {
-    if (selected.every(item => Math.abs(item.time - event.time) >= 14)) {
-      selected.push(event);
-    }
+    if (selected.every(item => Math.abs(item.time - event.time) >= 14)) selected.push(event);
     if (selected.length >= 5) break;
   }
 
-  return selected
-    .sort((a, b) => a.time - b.time)
-    .map(event => ({
-      time: event.time,
-      start: Math.max(0, event.time - 12),
-      end: Math.min(duration, event.time + 18),
-      reason: event.reasons.join(' + '),
-    }));
+  return selected.sort((a, b) => a.time - b.time).map(event => ({
+    time: event.time,
+    start: Math.max(0, event.time - 12),
+    end: Math.min(duration, event.time + 18),
+    reason: event.reasons.join(' + '),
+  }));
 }
 
 function formatTime(seconds) {
@@ -352,22 +410,25 @@ async function analyzeVideoBuffer(buffer, originalName) {
 
     const duration = Number(probe.format && probe.format.duration) ||
       Number((streams.find(stream => stream.codec_type === 'video') || {}).duration) || 0;
-    if (!duration || !Number.isFinite(duration)) {
-      throw new Error('Não consegui identificar a duração do vídeo.');
-    }
-    if (duration > MAX_VIDEO_DURATION) {
-      throw new Error('Para esta primeira versão, envie um vídeo de até 15 minutos.');
-    }
+    if (!duration || !Number.isFinite(duration)) throw new Error('Não consegui identificar a duração do vídeo.');
+    if (duration > MAX_VIDEO_DURATION) throw new Error('Para esta versão, envie um vídeo de até 15 minutos.');
 
     const hasAudio = streams.some(stream => stream.codec_type === 'audio');
     let audioLevels = [];
     let sceneTimes = [];
+    let transcription = { language: null, language_probability: 0, segments: [], error: null };
 
     if (hasAudio) {
       try {
         audioLevels = await getAudioLevels(inputPath);
       } catch (error) {
         console.log('A análise de áudio não foi concluída: ' + String(error && error.message || error));
+      }
+      try {
+        transcription = await transcribeWithFasterWhisper(inputPath);
+      } catch (error) {
+        transcription.error = String(error && error.message || error).slice(0, 500);
+        console.log('A transcrição Faster-Whisper não foi concluída: ' + transcription.error);
       }
     }
 
@@ -377,12 +438,14 @@ async function analyzeVideoBuffer(buffer, originalName) {
       console.log('A detecção de mudanças visuais não foi concluída: ' + String(error && error.message || error));
     }
 
+    const transcriptSegments = Array.isArray(transcription.segments) ? transcription.segments : [];
     return {
       duration,
       hasAudio,
       audioSamples: audioLevels.length,
       sceneChanges: sceneTimes.length,
-      candidates: buildCandidates(audioLevels, sceneTimes, duration),
+      transcription,
+      candidates: buildCandidates(audioLevels, sceneTimes, duration, transcriptSegments),
     };
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
@@ -403,7 +466,7 @@ async function acceptMode(chatId, mode, session) {
     `✅ Categoria selecionada: ${mode === 'inter' ? 'Internacional' : 'Futebol geral'}.`,
     '',
     'Você pode enviar um link para registrar o vídeo.',
-    'Para analisar possíveis momentos, anexe aqui o arquivo de vídeo autorizado (até 20 MB e 15 minutos).',
+    'Para transcrever e analisar, anexe aqui o arquivo de vídeo autorizado (até 20 MB e 15 minutos).',
     '',
     'Para cancelar, envie /cancelar.',
   ].join('\n'), { remove_keyboard: true });
@@ -412,17 +475,20 @@ async function acceptMode(chatId, mode, session) {
 async function processVideoAttachment(message, attachment, session) {
   const chatId = message.chat.id;
   if (attachment.fileSize && attachment.fileSize > MAX_VIDEO_SIZE) {
-    await sendMessage(chatId, '⚠️ O arquivo ultrapassa 20 MB. A API padrão do Telegram permite que o bot baixe arquivos de até 20 MB. Envie uma versão menor.');
+    await sendMessage(chatId, '⚠️ O arquivo ultrapassa 20 MB. Envie uma versão menor.');
     return false;
   }
 
   const previousStage = session.stage;
   session.stage = 'processing_video';
-  await sendMessage(chatId, '📥 Vídeo recebido. Vou analisar o áudio e as mudanças de cena para sugerir trechos que merecem revisão.');
+  await sendMessage(chatId, '📥 Vídeo recebido. Vou transcrever a narração com Faster-Whisper e combinar os horários com os sinais de áudio e imagem. O primeiro processamento pode demorar mais enquanto o modelo é baixado.');
 
   try {
     const buffer = await downloadTelegramFile(attachment.fileId);
     const analysis = await analyzeVideoBuffer(buffer, attachment.fileName);
+    const transcriptSegments = Array.isArray(analysis.transcription.segments) ? analysis.transcription.segments : [];
+    const fullTranscript = transcriptSegments.map(item => String(item.text || '').trim()).filter(Boolean).join(' ');
+
     session.stage = 'analysis_completed';
     session.videoAnalysis = {
       analyzedAt: new Date().toISOString(),
@@ -430,30 +496,48 @@ async function processVideoAttachment(message, attachment, session) {
       hasAudio: analysis.hasAudio,
       audioSamples: analysis.audioSamples,
       sceneChanges: analysis.sceneChanges,
+      transcriptionLanguage: analysis.transcription.language || null,
+      transcriptionText: fullTranscript.slice(0, 15000),
+      transcriptionError: analysis.transcription.error || null,
       candidates: analysis.candidates,
     };
 
     const lines = [
-      '✅ ANÁLISE TÉCNICA CONCLUÍDA!',
+      '✅ ANÁLISE COM TRANSCRIÇÃO CONCLUÍDA!',
       '',
       `⏱ Duração: ${formatTime(analysis.duration)}`,
       `🔊 Amostras de áudio: ${analysis.audioSamples}`,
-      `🎬 Mudanças de cena detectadas: ${analysis.sceneChanges}`,
+      `🎬 Mudanças de cena: ${analysis.sceneChanges}`,
+      `🗣 Idioma detectado: ${analysis.transcription.language || 'não identificado'}`,
+      `📝 Trechos transcritos: ${transcriptSegments.length}`,
       '',
     ];
 
+    if (analysis.transcription.error) {
+      lines.push('⚠️ A transcrição falhou: ' + analysis.transcription.error);
+      lines.push('A análise técnica de áudio e imagem ainda foi realizada.');
+      lines.push('');
+    } else if (fullTranscript) {
+      lines.push('📄 Início da transcrição:');
+      lines.push(fullTranscript.slice(0, 1000) + (fullTranscript.length > 1000 ? '…' : ''));
+      lines.push('');
+    } else if (!analysis.hasAudio) {
+      lines.push('Este vídeo não contém faixa de áudio para transcrever.');
+      lines.push('');
+    }
+
     if (analysis.candidates.length) {
-      lines.push('📍 Trechos sugeridos para revisar:');
+      lines.push('📍 Melhores momentos sugeridos para revisão:');
       lines.push('');
       analysis.candidates.forEach((item, index) => {
         lines.push(`${index + 1}. ${formatTime(item.start)}–${formatTime(item.end)} — ${item.reason}`);
       });
     } else {
-      lines.push('Não encontrei picos de áudio ou mudanças de cena que se destacassem neste arquivo. Isso não significa que não existam bons lances; apenas não apareceram sinais técnicos claros.');
+      lines.push('Não encontrei sinais técnicos ou palavras-chave suficientes para sugerir trechos. Isso não significa que não existam bons lances.');
     }
 
     lines.push('');
-    lines.push('⚠️ Esta primeira análise usa intensidade do áudio e mudanças visuais. Ela não reconhece sozinha gols, dribles ou defesas. Confira os trechos antes de escolher os cortes.');
+    lines.push('⚠️ A transcrição identifica palavras, não entende sozinha o contexto do lance. Confira os horários antes de publicar ou editar.');
     lines.push('O arquivo temporário foi apagado após a análise.');
     lines.push('');
     lines.push('Para preparar outro vídeo, envie /novo.');
@@ -462,7 +546,7 @@ async function processVideoAttachment(message, attachment, session) {
     return true;
   } catch (error) {
     session.stage = previousStage;
-    await sendMessage(chatId, '⚠️ Não consegui analisar esse arquivo: ' + String(error && error.message || error) + '\n\nVocê pode tentar outro vídeo.');
+    await sendMessage(chatId, '⚠️ Não consegui analisar esse arquivo: ' + String(error && error.message || error).slice(0, 700) + '\n\nVocê pode tentar outro vídeo.');
     return false;
   }
 }
@@ -482,7 +566,7 @@ async function handleMessage(message, sessions) {
       '⚽ Olá! Bem-vindo ao FutClips AI!',
       '',
       'Use /novo para iniciar um pedido.',
-      'Você pode registrar links e enviar arquivos de vídeo autorizados para uma análise técnica inicial.',
+      'Você pode registrar links e anexar vídeos autorizados para transcrição e análise técnica.',
     ].join('\n'));
     return false;
   }
@@ -496,7 +580,7 @@ async function handleMessage(message, sessions) {
       '/cancelar — cancelar o pedido atual',
       '/help — ver os comandos',
       '',
-      'Para a análise técnica, anexe um arquivo de vídeo autorizado de até 20 MB e 15 minutos.',
+      'Para transcrição e análise, anexe um vídeo autorizado de até 20 MB e 15 minutos.',
     ].join('\n'));
     return false;
   }
@@ -525,7 +609,6 @@ async function handleMessage(message, sessions) {
   }
 
   const session = sessions[chatId];
-
   if (attachment) {
     if (!session || !['awaiting_link', 'link_received'].includes(session.stage)) {
       await sendMessage(message.chat.id, 'Para analisar um vídeo, primeiro envie /novo e escolha a categoria.');
@@ -572,13 +655,13 @@ async function handleMessage(message, sessions) {
       lines.push('Plataforma: link externo.');
     }
     lines.push('');
-    lines.push('Para analisar possíveis momentos, anexe também o arquivo de vídeo autorizado aqui no Telegram (até 20 MB e 15 minutos). O link sozinho fornece apenas os dados públicos, como título e canal.');
+    lines.push('Para transcrever e analisar, anexe também o arquivo de vídeo autorizado aqui no Telegram (até 20 MB e 15 minutos). O link sozinho não fornece o áudio para esta análise.');
     await sendMessage(message.chat.id, lines.join('\n'));
     return true;
   }
 
   if (session && session.stage === 'link_received') {
-    await sendMessage(message.chat.id, 'Seu link já foi registrado. Anexe o arquivo de vídeo autorizado para iniciar a análise, ou envie /novo para outro pedido.');
+    await sendMessage(message.chat.id, 'Seu link já foi registrado. Anexe o arquivo de vídeo autorizado para iniciar a transcrição e análise, ou envie /novo para outro pedido.');
     return false;
   }
 
