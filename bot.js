@@ -89,6 +89,42 @@ async function sendMessage(chatId, text, replyMarkup) {
   await telegram('sendMessage', body);
 }
 
+function splitTelegramText(text, limit = 3500) {
+  const chunks = [];
+  let current = '';
+
+  for (const originalLine of String(text || '').split('\n')) {
+    let line = originalLine;
+
+    while (line.length > limit) {
+      const available = current ? limit - current.length - 1 : limit;
+      if (available > 0) {
+        current += (current ? '\n' : '') + line.slice(0, available);
+        line = line.slice(available);
+      }
+      if (current) chunks.push(current);
+      current = '';
+    }
+
+    const next = current ? current + '\n' + line : line;
+    if (next.length > limit) {
+      if (current) chunks.push(current);
+      current = line;
+    } else {
+      current = next;
+    }
+  }
+
+  if (current) chunks.push(current);
+  return chunks;
+}
+
+async function sendLongMessage(chatId, text) {
+  for (const chunk of splitTelegramText(text)) {
+    await sendMessage(chatId, chunk);
+  }
+}
+
 async function showModeChoices(chatId) {
   await sendMessage(chatId, 'Qual tipo de conteúdo você quer preparar? Toque em uma das opções:', {
     keyboard: [
@@ -286,96 +322,172 @@ function normalizeSpeech(text) {
     .toLowerCase()
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
-    .replace(/ç/g, 'c');
+    .replace(/ç/g, 'c')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
-function transcriptEvents(transcriptSegments) {
+function isLikelyAdvertisement(text) {
+  const clean = normalizeSpeech(text);
+  const directAdSignals = [
+    /\bpubli\b/,
+    /\bpublicidade\b/,
+    /\bconteudo patrocinado\b/,
+    /\bpatrocinad[oa]\b/,
+    /\buse (?:o )?meu cupom\b/,
+    /\bcupom(?: de desconto)?\b/,
+    /\blink (?:esta|ta|fica) na descricao\b/,
+    /\bfrete gratis\b/,
+    /\bcompre agora\b/,
+    /\baproveite (?:a )?(?:oferta|promocao)\b/,
+    /\bacesse (?:o )?(?:site|link)\b/,
+  ];
+  return directAdSignals.some(pattern => pattern.test(clean));
+}
+
+function scoreHookWindow(text, openingText) {
+  const clean = normalizeSpeech(text);
+  const opening = normalizeSpeech(openingText);
+  let score = 0;
+  const reasons = [];
+
   const rules = [
-    { pattern: /\b(gol|gols|golaco|marcou|balancou as redes|go+l+)\b/i, label: 'narração que pode indicar gol', score: 10 },
-    { pattern: /\b(defendeu|defesa|defesaca|espalmou|salvou|pegou|milagre do goleiro)\b/i, label: 'narração que pode indicar defesa', score: 7 },
-    { pattern: /\b(penalti|penalidade maxima|cartao vermelho|expulsao|expulso)\b/i, label: 'narração de possível lance decisivo', score: 8 },
-    { pattern: /\b(na trave|trave|finalizou|chutou|cabeceou|finalizacao perigosa)\b/i, label: 'narração de possível finalização', score: 5 },
-    { pattern: /\b(driblou|caneta|passou pelo marcador|cortou para dentro)\b/i, label: 'narração de possível jogada individual', score: 4 },
-    { pattern: /\b(impedimento|impedido|escanteio|falta perigosa)\b/i, label: 'narração de lance de bola parada', score: 3 },
+    {
+      pattern: /\b(por que|como assim|o que aconteceu|o que esta acontecendo|voce sabia|ja percebeu|quer saber|qual e o motivo)\b/,
+      points: 3,
+      reason: 'pergunta que desperta curiosidade',
+    },
+    {
+      pattern: /\b(a verdade e|vou te explicar|vou te contar|olha o que|o que ninguem|pouca gente sabe|o motivo e|entenda por que|presta atencao)\b/,
+      points: 3,
+      reason: 'promessa de explicação ou revelação',
+    },
+    {
+      pattern: /\b(mas|so que|na verdade|por outro lado|ao contrario|apesar disso|enquanto isso)\b/,
+      points: 2,
+      reason: 'contraste ou mudança de argumento',
+    },
+    {
+      pattern: /\b(absurdo|inacreditavel|surreal|historico|vergonha|vergonhoso|impressionante|ninguem fala|todo mundo|nunca|jamais)\b/,
+      points: 2,
+      reason: 'afirmação forte',
+    },
+    {
+      pattern: /\b(foi ai que|ate que|naquele momento|o que aconteceu depois|a partir dali|quando tudo comecou)\b/,
+      points: 2,
+      reason: 'construção de história',
+    },
+    {
+      pattern: /\b(eu acho|na minha opiniao|eu vou te falar|pra mim|para mim)\b/,
+      points: 1,
+      reason: 'opinião apresentada diretamente',
+    },
   ];
 
-  const events = [];
-  for (const segment of transcriptSegments || []) {
-    const originalText = String(segment.text || '');
-    const cleanText = normalizeSpeech(originalText);
-    if (!cleanText) continue;
-
-    for (const rule of rules) {
-      const match = rule.pattern.exec(cleanText);
-      if (!match) continue;
-
-      let time = (Number(segment.start) + Number(segment.end)) / 2;
-      if (Array.isArray(segment.words) && segment.words.length) {
-        const wordIndex = cleanText.slice(0, match.index).trim().split(/\s+/).filter(Boolean).length;
-        const word = segment.words[Math.min(wordIndex, segment.words.length - 1)];
-        if (word && Number.isFinite(Number(word.start))) time = Number(word.start);
-      }
-      if (Number.isFinite(time)) {
-        events.push({ time, reason: rule.label, score: rule.score });
-      }
+  for (const rule of rules) {
+    if (rule.pattern.test(clean)) {
+      score += rule.points;
+      reasons.push(rule.reason);
     }
   }
-  return events;
+
+  if (/[?]/.test(text)) {
+    score += 1.5;
+    if (!reasons.includes('pergunta direta')) reasons.push('pergunta direta');
+  }
+
+  if (rules.slice(0, 2).some(rule => rule.pattern.test(opening))) {
+    score += 2;
+    reasons.push('gancho aparece logo no começo');
+  }
+
+  const wordCount = clean.split(/\s+/).filter(Boolean).length;
+  if (wordCount >= 25 && wordCount <= 110) score += 1;
+  if (/[.!?…]$/.test(String(text || '').trim())) score += 0.5;
+
+  const isAd = isLikelyAdvertisement(clean);
+  if (isAd) {
+    score -= 12;
+    reasons.unshift('possível trecho de publicidade — descartado da seleção');
+  }
+
+  if (!reasons.length) reasons.push('fala contínua para revisão manual');
+  return { score, reasons, isAd };
 }
 
-function buildCandidates(audioLevels, sceneTimes, duration, transcriptSegments = []) {
-  const events = [];
+function buildHookCandidates(transcriptSegments, duration) {
+  const segments = (Array.isArray(transcriptSegments) ? transcriptSegments : [])
+    .filter(segment => {
+      return String(segment.text || '').trim() &&
+        Number.isFinite(Number(segment.start)) &&
+        Number.isFinite(Number(segment.end)) &&
+        Number(segment.end) > Number(segment.start);
+    })
+    .sort((a, b) => Number(a.start) - Number(b.start));
 
-  if (audioLevels.length >= 3) {
-    const baseline = median(audioLevels.map(item => item.level));
-    const smooth = audioLevels.map(item => {
-      const neighbors = audioLevels.filter(other => Math.abs(other.time - item.time) <= 1.5);
-      const average = neighbors.reduce((sum, other) => sum + other.level, 0) / neighbors.length;
-      return { time: item.time, level: average, score: average - baseline };
+  if (!segments.length) return [];
+
+  const windows = [];
+  for (let i = 0; i < segments.length; i++) {
+    const first = segments[i];
+    let lastIndex = i;
+
+    while (
+      lastIndex + 1 < segments.length &&
+      Number(segments[lastIndex + 1].end) - Number(first.start) <= 30
+    ) {
+      lastIndex++;
+    }
+
+    const last = segments[lastIndex];
+    const rawDuration = Number(last.end) - Number(first.start);
+    if (rawDuration < 12) continue;
+
+    const selectedSegments = segments.slice(i, lastIndex + 1);
+    const text = selectedSegments.map(item => String(item.text || '').trim()).join(' ').trim();
+    if (text.length < 45) continue;
+
+    const openingText = selectedSegments
+      .filter(item => Number(item.start) <= Number(first.start) + 8)
+      .map(item => String(item.text || '').trim())
+      .join(' ');
+    const evaluation = scoreHookWindow(text, openingText);
+
+    // Publicidade permanece na transcrição integral, mas não vira sugestão de corte.
+    if (evaluation.isAd) continue;
+
+    const start = Math.max(0, Number(first.start) - 1.0);
+    const end = Math.min(Number(duration), Number(last.end) + 1.5);
+    if (end - start < 10) continue;
+
+    windows.push({
+      start,
+      end,
+      time: (start + end) / 2,
+      score: evaluation.score,
+      reason: evaluation.reasons.slice(0, 3).join('; '),
+      quote: text.slice(0, 260),
+    });
+  }
+
+  windows.sort((a, b) => b.score - a.score);
+  const selected = [];
+
+  for (const candidate of windows) {
+    const overlapsTooMuch = selected.some(existing => {
+      const overlap = Math.max(
+        0,
+        Math.min(candidate.end, existing.end) - Math.max(candidate.start, existing.start)
+      );
+      const shorter = Math.min(candidate.end - candidate.start, existing.end - existing.start);
+      return shorter > 0 && overlap / shorter > 0.35;
     });
 
-    for (const item of smooth) {
-      if (item.time < 2 || item.time > duration - 2 || item.score < 2.5) continue;
-      const nearby = smooth.filter(other => Math.abs(other.time - item.time) <= 3.5);
-      if (nearby.some(other => other.time !== item.time && other.level > item.level)) continue;
-      events.push({ time: item.time, reason: 'pico de áudio', score: item.score + 2 });
-    }
-  }
-
-  for (const time of sceneTimes) {
-    if (time >= 2 && time <= duration - 2) {
-      events.push({ time, reason: 'mudança visual', score: 2 });
-    }
-  }
-
-  events.push(...transcriptEvents(transcriptSegments));
-  events.sort((a, b) => b.score - a.score);
-
-  const merged = [];
-  for (const event of events) {
-    if (event.time < 2 || event.time > duration - 2) continue;
-    const match = merged.find(item => Math.abs(item.time - event.time) <= 7);
-    if (match) {
-      if (!match.reasons.includes(event.reason)) match.reasons.push(event.reason);
-      match.score = Math.max(match.score, event.score) + 0.5;
-    } else {
-      merged.push({ time: event.time, reasons: [event.reason], score: event.score });
-    }
-  }
-
-  merged.sort((a, b) => b.score - a.score);
-  const selected = [];
-  for (const event of merged) {
-    if (selected.every(item => Math.abs(item.time - event.time) >= 14)) selected.push(event);
+    if (!overlapsTooMuch) selected.push(candidate);
     if (selected.length >= 5) break;
   }
 
-  return selected.sort((a, b) => a.time - b.time).map(event => ({
-    time: event.time,
-    start: Math.max(0, event.time - 12),
-    end: Math.min(duration, event.time + 18),
-    reason: event.reasons.join(' + '),
-  }));
+  return selected.sort((a, b) => a.start - b.start);
 }
 
 function formatTime(seconds) {
@@ -404,26 +516,25 @@ async function analyzeVideoBuffer(buffer, originalName) {
     ], 30000);
     const probe = JSON.parse(probeResult.stdout);
     const streams = Array.isArray(probe.streams) ? probe.streams : [];
+
     if (!streams.some(stream => stream.codec_type === 'video')) {
       throw new Error('O arquivo não contém uma faixa de vídeo reconhecível.');
     }
 
     const duration = Number(probe.format && probe.format.duration) ||
       Number((streams.find(stream => stream.codec_type === 'video') || {}).duration) || 0;
-    if (!duration || !Number.isFinite(duration)) throw new Error('Não consegui identificar a duração do vídeo.');
-    if (duration > MAX_VIDEO_DURATION) throw new Error('Para esta versão, envie um vídeo de até 15 minutos.');
+
+    if (!duration || !Number.isFinite(duration)) {
+      throw new Error('Não consegui identificar a duração do vídeo.');
+    }
+    if (duration > MAX_VIDEO_DURATION) {
+      throw new Error('Para esta versão, envie um vídeo de até 15 minutos.');
+    }
 
     const hasAudio = streams.some(stream => stream.codec_type === 'audio');
-    let audioLevels = [];
-    let sceneTimes = [];
     let transcription = { language: null, language_probability: 0, segments: [], error: null };
 
     if (hasAudio) {
-      try {
-        audioLevels = await getAudioLevels(inputPath);
-      } catch (error) {
-        console.log('A análise de áudio não foi concluída: ' + String(error && error.message || error));
-      }
       try {
         transcription = await transcribeWithFasterWhisper(inputPath);
       } catch (error) {
@@ -432,20 +543,12 @@ async function analyzeVideoBuffer(buffer, originalName) {
       }
     }
 
-    try {
-      sceneTimes = await getSceneChanges(inputPath);
-    } catch (error) {
-      console.log('A detecção de mudanças visuais não foi concluída: ' + String(error && error.message || error));
-    }
-
     const transcriptSegments = Array.isArray(transcription.segments) ? transcription.segments : [];
     return {
       duration,
       hasAudio,
-      audioSamples: audioLevels.length,
-      sceneChanges: sceneTimes.length,
       transcription,
-      candidates: buildCandidates(audioLevels, sceneTimes, duration, transcriptSegments),
+      candidates: buildHookCandidates(transcriptSegments, duration),
     };
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
@@ -481,68 +584,90 @@ async function processVideoAttachment(message, attachment, session) {
 
   const previousStage = session.stage;
   session.stage = 'processing_video';
-  await sendMessage(chatId, '📥 Vídeo recebido. Vou transcrever a narração com Faster-Whisper e combinar os horários com os sinais de áudio e imagem. O primeiro processamento pode demorar mais enquanto o modelo é baixado.');
+  await sendMessage(chatId, '📥 Vídeo recebido. Primeiro vou transcrever toda a fala, incluindo a publicidade inicial. Depois vou avaliar o texto para encontrar possíveis ganchos.');
 
   try {
     const buffer = await downloadTelegramFile(attachment.fileId);
     const analysis = await analyzeVideoBuffer(buffer, attachment.fileName);
-    const transcriptSegments = Array.isArray(analysis.transcription.segments) ? analysis.transcription.segments : [];
-    const fullTranscript = transcriptSegments.map(item => String(item.text || '').trim()).filter(Boolean).join(' ');
+    const transcriptSegments = Array.isArray(analysis.transcription.segments)
+      ? analysis.transcription.segments
+      : [];
+    const fullTranscript = transcriptSegments
+      .map(item => String(item.text || '').trim())
+      .filter(Boolean)
+      .join(' ');
+    const timestampedTranscript = transcriptSegments.map(item => {
+      return `[${formatTime(Number(item.start))}–${formatTime(Number(item.end))}] ${String(item.text || '').trim()}`;
+    }).filter(line => !line.endsWith('] ')).join('\n');
 
     session.stage = 'analysis_completed';
     session.videoAnalysis = {
       analyzedAt: new Date().toISOString(),
       duration: analysis.duration,
       hasAudio: analysis.hasAudio,
-      audioSamples: analysis.audioSamples,
-      sceneChanges: analysis.sceneChanges,
       transcriptionLanguage: analysis.transcription.language || null,
-      transcriptionText: fullTranscript.slice(0, 15000),
+      transcriptionText: fullTranscript.slice(0, 45000),
       transcriptionError: analysis.transcription.error || null,
       candidates: analysis.candidates,
     };
 
-    const lines = [
-      '✅ ANÁLISE COM TRANSCRIÇÃO CONCLUÍDA!',
+    const summary = [
+      '✅ TRANSCRIÇÃO E ANÁLISE DE TEXTO CONCLUÍDAS!',
       '',
-      `⏱ Duração: ${formatTime(analysis.duration)}`,
-      `🔊 Amostras de áudio: ${analysis.audioSamples}`,
-      `🎬 Mudanças de cena: ${analysis.sceneChanges}`,
+      `⏱ Duração do vídeo: ${formatTime(analysis.duration)}`,
       `🗣 Idioma detectado: ${analysis.transcription.language || 'não identificado'}`,
-      `📝 Trechos transcritos: ${transcriptSegments.length}`,
+      `📝 Segmentos transcritos: ${transcriptSegments.length}`,
+      `🔤 Caracteres transcritos: ${fullTranscript.length}`,
       '',
     ];
 
     if (analysis.transcription.error) {
-      lines.push('⚠️ A transcrição falhou: ' + analysis.transcription.error);
-      lines.push('A análise técnica de áudio e imagem ainda foi realizada.');
-      lines.push('');
-    } else if (fullTranscript) {
-      lines.push('📄 Início da transcrição:');
-      lines.push(fullTranscript.slice(0, 1000) + (fullTranscript.length > 1000 ? '…' : ''));
-      lines.push('');
-    } else if (!analysis.hasAudio) {
-      lines.push('Este vídeo não contém faixa de áudio para transcrever.');
-      lines.push('');
+      summary.push('⚠️ A transcrição apresentou um erro: ' + analysis.transcription.error);
+      await sendMessage(chatId, summary.join('\n'));
+      return true;
     }
+
+    if (!fullTranscript) {
+      summary.push('Não encontrei fala reconhecível no vídeo. Confira se o áudio está audível e tente novamente.');
+      await sendMessage(chatId, summary.join('\n'));
+      return true;
+    }
+
+    summary.push('A transcrição abaixo inclui também a publicidade. Os trechos com sinais claros de anúncio não serão escolhidos como ganchos.');
+    await sendMessage(chatId, summary.join('\n'));
+
+    await sendLongMessage(
+      chatId,
+      '📄 TRANSCRIÇÃO COMPLETA COM HORÁRIOS\n\n' + timestampedTranscript
+    );
+
+    const candidateLines = [
+      '🎯 POSSÍVEIS GANCHOS PARA CORTES',
+      '',
+      'As sugestões priorizam perguntas, afirmações fortes, contrastes e construções de história. Não são classificações semânticas feitas por uma IA; confira o contexto antes de escolher.',
+      '',
+    ];
 
     if (analysis.candidates.length) {
-      lines.push('📍 Melhores momentos sugeridos para revisão:');
-      lines.push('');
       analysis.candidates.forEach((item, index) => {
-        lines.push(`${index + 1}. ${formatTime(item.start)}–${formatTime(item.end)} — ${item.reason}`);
+        candidateLines.push(
+          `${index + 1}. ${formatTime(item.start)}–${formatTime(item.end)} | Pontuação: ${item.score.toFixed(1)}`
+        );
+        candidateLines.push(`Motivo: ${item.reason}`);
+        candidateLines.push(`Trecho: “${item.quote}”`);
+        candidateLines.push('');
       });
     } else {
-      lines.push('Não encontrei sinais técnicos ou palavras-chave suficientes para sugerir trechos. Isso não significa que não existam bons lances.');
+      candidateLines.push('Não encontrei um gancho textual forte com os critérios atuais. A transcrição completa foi enviada acima; revise-a para escolher manualmente um trecho.');
+      candidateLines.push('');
     }
 
-    lines.push('');
-    lines.push('⚠️ A transcrição identifica palavras, não entende sozinha o contexto do lance. Confira os horários antes de publicar ou editar.');
-    lines.push('O arquivo temporário foi apagado após a análise.');
-    lines.push('');
-    lines.push('Para preparar outro vídeo, envie /novo.');
+    candidateLines.push('Observação: o Whisper transcreve a fala. A seleção de ganchos nesta versão usa critérios de texto e não compreende totalmente ironia, contexto ou intenção do comentarista.');
+    candidateLines.push('O arquivo temporário foi apagado após a análise.');
+    candidateLines.push('');
+    candidateLines.push('Para preparar outro vídeo, envie /novo.');
 
-    await sendMessage(chatId, lines.join('\n'));
+    await sendLongMessage(chatId, candidateLines.join('\n'));
     return true;
   } catch (error) {
     session.stage = previousStage;
@@ -566,7 +691,7 @@ async function handleMessage(message, sessions) {
       '⚽ Olá! Bem-vindo ao FutClips AI!',
       '',
       'Use /novo para iniciar um pedido.',
-      'Você pode registrar links e anexar vídeos autorizados para transcrição e análise técnica.',
+      'Você pode registrar links e anexar vídeos autorizados para transcrição completa e seleção de possíveis ganchos pelo texto.',
     ].join('\n'));
     return false;
   }
