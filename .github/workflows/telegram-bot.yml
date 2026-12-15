@@ -15,6 +15,7 @@ concurrency:
 jobs:
   poll-telegram:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Baixar o repositorio
         uses: actions/checkout@v4
@@ -24,10 +25,34 @@ jobs:
         with:
           node-version: '22'
 
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Restaurar cache do Whisper e do pip
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/huggingface/hub
+            ~/.cache/pip
+          key: faster-whisper-small-${{ runner.os }}-py311-v1
+
+      - name: Instalar Faster-Whisper
+        run: |
+          python -m pip install --disable-pip-version-check faster-whisper==1.2.1
+
+      - name: Instalar FFmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+
       - name: Verificar mensagens do Telegram
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           BOT_STATE_KEY: ${{ secrets.BOT_STATE_KEY }}
+          FUTCLIPS_WHISPER_MODEL: small
+          FUTCLIPS_WHISPER_CPU_THREADS: '2'
         run: node bot.js
 
       - name: Salvar o ponto de leitura e sessoes criptografadas
