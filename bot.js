@@ -20,6 +20,8 @@ const sessionsPath = path.join(stateDir, 'sessions.enc');
 const MAX_VIDEO_SIZE = 20 * 1024 * 1024;
 const MAX_VIDEO_DURATION = 15 * 60;
 const WHISPER_TIMEOUT = 20 * 60 * 1000;
+const RENDER_TIMEOUT = 12 * 60 * 1000;
+const MAX_CLIPS_PER_REQUEST = 3;
 
 fs.mkdirSync(stateDir, { recursive: true });
 
@@ -678,6 +680,11 @@ async function processVideoAttachment(message, attachment, session) {
     }).filter(line => !line.endsWith('] ')).join('\n');
 
     session.stage = 'analysis_completed';
+    session.videoFile = {
+      fileId: attachment.fileId,
+      fileName: attachment.fileName || 'video.mp4',
+      fileSize: attachment.fileSize || buffer.length,
+    };
     session.videoAnalysis = {
       analyzedAt: new Date().toISOString(),
       duration: analysis.duration,
@@ -685,6 +692,7 @@ async function processVideoAttachment(message, attachment, session) {
       transcriptionLanguage: analysis.transcription.language || null,
       transcriptionText: fullTranscript.slice(0, 45000),
       transcriptionError: analysis.transcription.error || null,
+      transcriptSegments,
       candidates: analysis.candidates,
     };
 
@@ -749,6 +757,10 @@ async function processVideoAttachment(message, attachment, session) {
     candidateLines.push('Limitação: o Faster-Whisper transcreve; a pontuação é uma análise heurística do texto, não uma compreensão humana do contexto nem uma previsão real de engajamento.');
     candidateLines.push('O arquivo temporário foi apagado após a análise.');
     candidateLines.push('');
+    if (analysis.candidates.length) {
+      candidateLines.push('Para gerar os vídeos escolhidos, envie: /cortes 1,3');
+      candidateLines.push(`Você pode escolher até ${MAX_CLIPS_PER_REQUEST} trechos por vez.`);
+    }
     candidateLines.push('Para preparar outro vídeo, envie /novo.');
 
     await sendLongMessage(chatId, candidateLines.join('\n'));
@@ -757,6 +769,144 @@ async function processVideoAttachment(message, attachment, session) {
     session.stage = previousStage;
     await sendMessage(chatId, '⚠️ Não consegui analisar esse arquivo: ' + String(error && error.message || error).slice(0, 700) + '\n\nVocê pode tentar outro vídeo.');
     return false;
+  }
+}
+
+function makeClipTitle(candidate, index) {
+  const source = String(candidate.quote || '').replace(/\s+/g, ' ').trim();
+  const firstSentence = source.split(/(?<=[.!?])\s+/)[0] || source;
+  let title = firstSentence;
+  if (title.length > 58) {
+    title = title.split(/\s+/).slice(0, 9).join(' ');
+  }
+  title = title.replace(/[“”"']/g, '').trim();
+  if (title.length > 64) title = title.slice(0, 61).trimEnd() + '…';
+  return title || `CORTE ${index}`;
+}
+
+async function sendVideoFile(chatId, filePath, caption) {
+  const form = new FormData();
+  const bytes = fs.readFileSync(filePath);
+  form.append('chat_id', String(chatId));
+  form.append('caption', caption.slice(0, 900));
+  form.append('video', new Blob([bytes], { type: 'video/mp4' }), path.basename(filePath));
+
+  const response = await fetch(`https://api.telegram.org/bot${token}/sendVideo`, {
+    method: 'POST',
+    body: form,
+    signal: AbortSignal.timeout(180000),
+  });
+
+  let result;
+  try {
+    result = await response.json();
+  } catch {
+    throw new Error(`Telegram não retornou JSON ao enviar o vídeo (${response.status}).`);
+  }
+  if (!response.ok || !result.ok) {
+    throw new Error(`Telegram sendVideo: ${result.description || response.statusText}`);
+  }
+  return result.result;
+}
+
+function findCtaAsset() {
+  const candidates = [
+    path.join(__dirname, 'assets', 'cta-inter.webp'),
+    path.join(__dirname, 'assets', 'cta-inter.webp.webp'),
+    path.join(__dirname, 'assets', 'cta-inter.png'),
+  ];
+  return candidates.find(file => fs.existsSync(file)) || null;
+}
+
+async function renderSelectedClips(chatId, session, requestedIndexes) {
+  if (!session.videoFile || !session.videoFile.fileId || !session.videoAnalysis) {
+    await sendMessage(chatId, 'Não encontrei o arquivo original deste pedido. Envie /novo e anexe o vídeo novamente.');
+    return false;
+  }
+
+  const candidates = session.videoAnalysis.candidates || [];
+  const uniqueIndexes = [...new Set(requestedIndexes)];
+  if (!uniqueIndexes.length || uniqueIndexes.some(index => !Number.isInteger(index) || index < 1 || index > candidates.length)) {
+    await sendMessage(chatId, `Escolha números entre 1 e ${candidates.length}. Exemplo: /cortes 1,3`);
+    return false;
+  }
+  if (uniqueIndexes.length > MAX_CLIPS_PER_REQUEST) {
+    await sendMessage(chatId, `Escolha no máximo ${MAX_CLIPS_PER_REQUEST} trechos por vez para manter a renderização estável.`);
+    return false;
+  }
+
+  const ctaPath = findCtaAsset();
+  if (!ctaPath) {
+    await sendMessage(chatId, 'Não encontrei a arte assets/cta-inter.webp. Confira o nome do arquivo dentro da pasta assets.');
+    return false;
+  }
+
+  const rendererPath = path.join(__dirname, 'render_clip.py');
+  if (!fs.existsSync(rendererPath)) {
+    await sendMessage(chatId, 'Não encontrei render_clip.py no repositório. Crie esse arquivo antes de gerar os cortes.');
+    return false;
+  }
+
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'futclipsai-render-'));
+  session.stage = 'rendering_clips';
+  await sendMessage(chatId, `🎬 Vou renderizar ${uniqueIndexes.length} corte(s) no layout BOTTOM do Internacional. Cada vídeo terá 1080×1920, título, CTA fixo e legendas sincronizadas.`);
+
+  try {
+    const videoBuffer = await downloadTelegramFile(session.videoFile.fileId);
+    const extension = path.extname(session.videoFile.fileName || 'video.mp4').toLowerCase();
+    const allowed = ['.mp4', '.mov', '.m4v', '.webm', '.mkv'];
+    const videoPath = path.join(tempDir, `source${allowed.includes(extension) ? extension : '.mp4'}`);
+    fs.writeFileSync(videoPath, videoBuffer, { mode: 0o600 });
+
+    const transcriptPath = path.join(tempDir, 'transcript.json');
+    fs.writeFileSync(
+      transcriptPath,
+      JSON.stringify(session.videoAnalysis.transcriptSegments || []),
+      { mode: 0o600 }
+    );
+
+    let sentCount = 0;
+    for (const index of uniqueIndexes) {
+      const candidate = candidates[index - 1];
+      const clipDuration = Number(candidate.end) - Number(candidate.start);
+      if (!Number.isFinite(clipDuration) || clipDuration < 30 || clipDuration > 60) {
+        throw new Error(`O trecho ${index} não tem duração entre 30 e 60 segundos.`);
+      }
+
+      const title = makeClipTitle(candidate, index);
+      const outputPath = path.join(tempDir, `futclipsai-corte-${index}.mp4`);
+      await runCommand('python', [
+        rendererPath,
+        videoPath,
+        ctaPath,
+        outputPath,
+        String(candidate.start),
+        String(candidate.end),
+        title,
+        transcriptPath,
+      ], RENDER_TIMEOUT);
+
+      const caption = [
+        `⚽ FUTCLIPS AI | CORTE ${index}`,
+        title,
+        `${formatTime(candidate.start)} – ${formatTime(candidate.end)} | ${Math.round(clipDuration)}s`,
+        `Seleção: ${candidate.reason || 'gancho textual'}`,
+      ].join('\n');
+      await sendVideoFile(chatId, outputPath, caption);
+      sentCount++;
+    }
+
+    session.stage = 'clips_generated';
+    session.lastRenderedIndexes = uniqueIndexes;
+    session.lastRenderedAt = new Date().toISOString();
+    await sendMessage(chatId, `✅ Finalizado! Enviei ${sentCount} vídeo(s) no layout BOTTOM. Você pode gerar outros trechos deste mesmo material com /cortes 2,4.`);
+    return true;
+  } catch (error) {
+    session.stage = 'analysis_completed';
+    await sendMessage(chatId, '⚠️ Não consegui finalizar a renderização: ' + String(error && error.message || error).slice(0, 900));
+    return false;
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
   }
 }
 
@@ -818,6 +968,21 @@ async function handleMessage(message, sessions) {
   }
 
   const session = sessions[chatId];
+
+  if (command === '/cortes') {
+    if (!session || !['analysis_completed', 'clips_generated'].includes(session.stage)) {
+      await sendMessage(message.chat.id, 'Primeiro envie /novo, anexe o vídeo e aguarde a lista de trechos sugeridos.');
+      return false;
+    }
+    const argument = text.replace(/^\/cortes(?:@\w+)?/i, '').trim();
+    const indexes = argument.split(',').map(value => Number(value.trim()));
+    if (!argument || indexes.some(value => !Number.isInteger(value) || value < 1)) {
+      await sendMessage(message.chat.id, 'Use assim: /cortes 1,3. Você pode escolher até 3 trechos por vez.');
+      return false;
+    }
+    return renderSelectedClips(message.chat.id, session, indexes);
+  }
+
   if (attachment) {
     if (!session || !['awaiting_link', 'link_received'].includes(session.stage)) {
       await sendMessage(message.chat.id, 'Para analisar um vídeo, primeiro envie /novo e escolha a categoria.');
@@ -879,7 +1044,7 @@ async function handleMessage(message, sessions) {
     return false;
   }
 
-  if (session && session.stage === 'processing_video') {
+  if (session && ['processing_video', 'rendering_clips'].includes(session.stage)) {
     await sendMessage(message.chat.id, 'O vídeo deste pedido está sendo processado. Aguarde a mensagem com o resultado.');
     return false;
   }
