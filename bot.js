@@ -329,90 +329,142 @@ function normalizeSpeech(text) {
 
 function isLikelyAdvertisement(text) {
   const clean = normalizeSpeech(text);
-  const directAdSignals = [
+  const explicitSignals = [
     /\bpubli\b/,
     /\bpublicidade\b/,
     /\bconteudo patrocinado\b/,
-    /\bpatrocinad[oa]\b/,
-    /\buse (?:o )?meu cupom\b/,
-    /\bcupom(?: de desconto)?\b/,
-    /\blink (?:esta|ta|fica) na descricao\b/,
+    /\bparceria paga\b/,
+    /\banuncio pago\b/,
+    /\bpatrocinado por\b/,
+    /\beste video e oferecido por\b/,
+  ];
+
+  if (explicitSignals.some(pattern => pattern.test(clean))) return true;
+
+  const commercialSignals = [
+    /\bcupom\b/,
+    /\bdesconto\b/,
     /\bfrete gratis\b/,
     /\bcompre agora\b/,
-    /\baproveite (?:a )?(?:oferta|promocao)\b/,
     /\bacesse (?:o )?(?:site|link)\b/,
+    /\blink (?:esta|ta|fica) na descricao\b/,
+    /\baproveite (?:a )?(?:oferta|promocao)\b/,
+    /\bna nossa loja\b/,
+    /\bproduto (?:da|do) patrocinador\b/,
   ];
-  return directAdSignals.some(pattern => pattern.test(clean));
+
+  const commercialCount = commercialSignals.filter(pattern => pattern.test(clean)).length;
+  return commercialCount >= 2;
 }
 
-function scoreHookWindow(text, openingText) {
+function countPatternMatches(text, pattern) {
+  const matches = String(text || '').match(pattern);
+  return matches ? matches.length : 0;
+}
+
+function scoreHookWindow(text, openingText, closingText) {
   const clean = normalizeSpeech(text);
   const opening = normalizeSpeech(openingText);
-  let score = 0;
+  const closing = normalizeSpeech(closingText);
   const reasons = [];
+  let score = 0;
 
   const rules = [
     {
-      pattern: /\b(por que|como assim|o que aconteceu|o que esta acontecendo|voce sabia|ja percebeu|quer saber|qual e o motivo)\b/,
-      points: 3,
-      reason: 'pergunta que desperta curiosidade',
+      pattern: /\b(olha so|presta atencao|voce precisa entender|tem uma coisa|vou te explicar|vou te contar|sabe o que|quer saber|o que pouca gente percebe|o detalhe e|a questao e|o ponto e|ninguem esta falando|ninguem fala sobre isso)\b/,
+      points: 14,
+      reason: 'abertura que desperta curiosidade',
+      target: 'opening',
     },
     {
-      pattern: /\b(a verdade e|vou te explicar|vou te contar|olha o que|o que ninguem|pouca gente sabe|o motivo e|entenda por que|presta atencao)\b/,
-      points: 3,
-      reason: 'promessa de explicação ou revelação',
+      pattern: /\b(por que|como assim|o que aconteceu|o que esta acontecendo|qual e o motivo|voce sabia|ja percebeu|imagina se|e se|sera que)\b/,
+      points: 10,
+      reason: 'pergunta ou curiosidade',
+      target: 'all',
     },
     {
-      pattern: /\b(mas|so que|na verdade|por outro lado|ao contrario|apesar disso|enquanto isso)\b/,
-      points: 2,
-      reason: 'contraste ou mudança de argumento',
+      pattern: /\b(na minha opiniao|eu acho que|eu penso que|pra mim|para mim|eu discordo|nao concordo|isso nao faz sentido|nao da para aceitar|e inaceitavel|e uma vergonha)\b/,
+      points: 9,
+      reason: 'opinião clara ou posicionamento forte',
+      target: 'all',
     },
     {
-      pattern: /\b(absurdo|inacreditavel|surreal|historico|vergonha|vergonhoso|impressionante|ninguem fala|todo mundo|nunca|jamais)\b/,
-      points: 2,
-      reason: 'afirmação forte',
+      pattern: /\b(mas|so que|porem|na verdade|por outro lado|ao contrario|apesar disso|o problema e|a diferenca e|por mais que)\b/,
+      points: 7,
+      reason: 'contraste que cria tensão',
+      target: 'all',
     },
     {
-      pattern: /\b(foi ai que|ate que|naquele momento|o que aconteceu depois|a partir dali|quando tudo comecou)\b/,
-      points: 2,
+      pattern: /\b(absurdo|inacreditavel|surreal|historico|vergonha|vergonhoso|impressionante|revoltante|injusto|ridiculo|gigante|decisivo)\b/,
+      points: 6,
+      reason: 'linguagem enfática ou emocional',
+      target: 'all',
+    },
+    {
+      pattern: /\b(foi ai que|naquele momento|a partir dali|depois disso|o que aconteceu depois|quando tudo comecou|a historia comecou|lembra quando)\b/,
+      points: 7,
       reason: 'construção de história',
+      target: 'all',
     },
     {
-      pattern: /\b(eu acho|na minha opiniao|eu vou te falar|pra mim|para mim)\b/,
-      points: 1,
-      reason: 'opinião apresentada diretamente',
+      pattern: /\b(por isso|entao|no fim das contas|a resposta e|isso mostra que|o motivo e|e exatamente por isso|resumindo)\b/,
+      points: 5,
+      reason: 'explicação ou conclusão',
+      target: 'closing',
     },
   ];
 
   for (const rule of rules) {
-    if (rule.pattern.test(clean)) {
+    const targetText = rule.target === 'opening'
+      ? opening
+      : rule.target === 'closing'
+        ? closing
+        : clean;
+    if (rule.pattern.test(targetText)) {
       score += rule.points;
       reasons.push(rule.reason);
     }
   }
 
-  if (/[?]/.test(text)) {
-    score += 1.5;
-    if (!reasons.includes('pergunta direta')) reasons.push('pergunta direta');
-  }
-
-  if (rules.slice(0, 2).some(rule => rule.pattern.test(opening))) {
-    score += 2;
-    reasons.push('gancho aparece logo no começo');
+  const questionCount = countPatternMatches(clean, /\?/g);
+  if (questionCount > 0) {
+    score += Math.min(8, questionCount * 4);
+    reasons.push(questionCount > 1 ? 'várias perguntas ao longo da fala' : 'pergunta direta');
   }
 
   const wordCount = clean.split(/\s+/).filter(Boolean).length;
-  if (wordCount >= 25 && wordCount <= 110) score += 1;
-  if (/[.!?…]$/.test(String(text || '').trim())) score += 0.5;
+  if (wordCount >= 45 && wordCount <= 150) {
+    score += 5;
+    reasons.push('quantidade de conteúdo adequada para um corte curto');
+  } else if (wordCount < 25) {
+    score -= 5;
+  }
+
+  if (/\b(19\d{2}|20\d{2}|\d{1,3}%|\d{1,2} a \d{1,2})\b/.test(clean)) {
+    score += 3;
+    reasons.push('referência concreta que dá contexto');
+  }
+
+  const fillerCount = countPatternMatches(clean, /\b(ne|tipo|assim|daí|entendeu)\b/g);
+  if (wordCount > 0 && fillerCount / wordCount > 0.09) {
+    score -= 3;
+  }
 
   const isAd = isLikelyAdvertisement(clean);
   if (isAd) {
-    score -= 12;
-    reasons.unshift('possível trecho de publicidade — descartado da seleção');
+    score -= 40;
+    reasons.unshift('possível publicidade — removida da seleção');
   }
 
-  if (!reasons.length) reasons.push('fala contínua para revisão manual');
-  return { score, reasons, isAd };
+  if (!reasons.length) {
+    reasons.push('fala contínua com conteúdo para avaliação manual');
+  }
+
+  return {
+    score: Math.max(0, Math.min(100, score)),
+    reasons,
+    isAd,
+  };
 }
 
 function buildHookCandidates(transcriptSegments, duration) {
@@ -428,46 +480,71 @@ function buildHookCandidates(transcriptSegments, duration) {
   if (!segments.length) return [];
 
   const windows = [];
+  let lastAnchorTime = -Infinity;
+  const targetDurations = [35, 45, 55];
+
   for (let i = 0; i < segments.length; i++) {
     const first = segments[i];
-    let lastIndex = i;
+    const start = Math.max(0, Number(first.start) - 0.5);
 
-    while (
-      lastIndex + 1 < segments.length &&
-      Number(segments[lastIndex + 1].end) - Number(first.start) <= 30
-    ) {
-      lastIndex++;
+    // Gera janelas móveis, espaçadas, para não avaliar milhares de cortes quase iguais.
+    if (start - lastAnchorTime < 8) continue;
+    lastAnchorTime = start;
+
+    const possibleEnds = [];
+    for (let j = i; j < segments.length; j++) {
+      const end = Math.min(Number(duration), Number(segments[j].end) + 0.5);
+      const windowDuration = end - start;
+      if (windowDuration > 60) break;
+      if (windowDuration >= 30) possibleEnds.push({ index: j, end, windowDuration });
     }
 
-    const last = segments[lastIndex];
-    const rawDuration = Number(last.end) - Number(first.start);
-    if (rawDuration < 12) continue;
+    if (!possibleEnds.length) continue;
 
-    const selectedSegments = segments.slice(i, lastIndex + 1);
-    const text = selectedSegments.map(item => String(item.text || '').trim()).join(' ').trim();
-    if (text.length < 45) continue;
+    const usedEndIndices = new Set();
+    for (const target of targetDurations) {
+      const chosen = possibleEnds.reduce((best, item) => {
+        if (usedEndIndices.has(item.index)) return best;
+        if (!best) return item;
+        return Math.abs(item.windowDuration - target) < Math.abs(best.windowDuration - target)
+          ? item
+          : best;
+      }, null);
 
-    const openingText = selectedSegments
-      .filter(item => Number(item.start) <= Number(first.start) + 8)
-      .map(item => String(item.text || '').trim())
-      .join(' ');
-    const evaluation = scoreHookWindow(text, openingText);
+      if (!chosen) continue;
+      usedEndIndices.add(chosen.index);
 
-    // Publicidade permanece na transcrição integral, mas não vira sugestão de corte.
-    if (evaluation.isAd) continue;
+      const end = chosen.end;
+      const selectedSegments = segments.slice(i, chosen.index + 1);
+      const text = selectedSegments
+        .map(item => String(item.text || '').trim())
+        .filter(Boolean)
+        .join(' ')
+        .trim();
 
-    const start = Math.max(0, Number(first.start) - 1.0);
-    const end = Math.min(Number(duration), Number(last.end) + 1.5);
-    if (end - start < 10) continue;
+      if (text.length < 100) continue;
 
-    windows.push({
-      start,
-      end,
-      time: (start + end) / 2,
-      score: evaluation.score,
-      reason: evaluation.reasons.slice(0, 3).join('; '),
-      quote: text.slice(0, 260),
-    });
+      const openingText = selectedSegments
+        .filter(item => Number(item.start) <= Number(first.start) + 9)
+        .map(item => String(item.text || '').trim())
+        .join(' ');
+      const closingText = selectedSegments
+        .filter(item => Number(item.end) >= end - 9)
+        .map(item => String(item.text || '').trim())
+        .join(' ');
+
+      const evaluation = scoreHookWindow(text, openingText, closingText);
+      if (evaluation.isAd) continue;
+
+      windows.push({
+        start,
+        end,
+        duration: end - start,
+        score: evaluation.score,
+        reason: evaluation.reasons.slice(0, 4).join('; '),
+        quote: text.slice(0, 380),
+      });
+    }
   }
 
   windows.sort((a, b) => b.score - a.score);
@@ -479,8 +556,8 @@ function buildHookCandidates(transcriptSegments, duration) {
         0,
         Math.min(candidate.end, existing.end) - Math.max(candidate.start, existing.start)
       );
-      const shorter = Math.min(candidate.end - candidate.start, existing.end - existing.start);
-      return shorter > 0 && overlap / shorter > 0.35;
+      const shorter = Math.min(candidate.duration, existing.duration);
+      return shorter > 0 && overlap / shorter > 0.45;
     });
 
     if (!overlapsTooMuch) selected.push(candidate);
@@ -642,19 +719,25 @@ async function processVideoAttachment(message, attachment, session) {
     );
 
     const candidateLines = [
-      '🎯 POSSÍVEIS GANCHOS PARA CORTES',
+      '🎯 MELHORES TRECHOS PARA REVISAR (30 A 60 SEGUNDOS)',
       '',
-      'As sugestões priorizam perguntas, afirmações fortes, contrastes e construções de história. Não são classificações semânticas feitas por uma IA; confira o contexto antes de escolher.',
+      'Analisei blocos de aproximadamente 35, 45 e 55 segundos. A pontuação mede sinais textuais de possível interesse — não é previsão de visualizações nem garantia de engajamento.',
       '',
     ];
 
     if (analysis.candidates.length) {
       analysis.candidates.forEach((item, index) => {
+        const level = item.score >= 32
+          ? 'sinais textuais fortes'
+          : item.score >= 20
+            ? 'sinais textuais interessantes'
+            : 'vale revisar manualmente';
         candidateLines.push(
-          `${index + 1}. ${formatTime(item.start)}–${formatTime(item.end)} | Pontuação: ${item.score.toFixed(1)}`
+          `${index + 1}. ${formatTime(item.start)}–${formatTime(item.end)} | ${Math.round(item.duration)} segundos`
         );
-        candidateLines.push(`Motivo: ${item.reason}`);
-        candidateLines.push(`Trecho: “${item.quote}”`);
+        candidateLines.push(`Avaliação: ${level} (${Math.round(item.score)}/100)`);
+        candidateLines.push(`Por que foi selecionado: ${item.reason}`);
+        candidateLines.push(`Fala do trecho: “${item.quote}”`);
         candidateLines.push('');
       });
     } else {
@@ -662,7 +745,8 @@ async function processVideoAttachment(message, attachment, session) {
       candidateLines.push('');
     }
 
-    candidateLines.push('Observação: o Whisper transcreve a fala. A seleção de ganchos nesta versão usa critérios de texto e não compreende totalmente ironia, contexto ou intenção do comentarista.');
+    candidateLines.push('Critério: priorizei curiosidade no começo, perguntas, opiniões claras, contrastes, emoção, história e conclusão. Trechos com sinais fortes de publicidade são excluídos da seleção, mas continuam na transcrição.');
+    candidateLines.push('Limitação: o Faster-Whisper transcreve; a pontuação é uma análise heurística do texto, não uma compreensão humana do contexto nem uma previsão real de engajamento.');
     candidateLines.push('O arquivo temporário foi apagado após a análise.');
     candidateLines.push('');
     candidateLines.push('Para preparar outro vídeo, envie /novo.');
