@@ -40,12 +40,12 @@ jobs:
 
       - name: Instalar Faster-Whisper
         run: |
-          python -m pip install --disable-pip-version-check faster-whisper==1.2.1
+          python -m pip install --disable-pip-version-check faster-whisper==1.2.1 pillow
 
       - name: Instalar FFmpeg
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg
+          sudo apt-get install -y -qq ffmpeg fonts-dejavu-core
 
       - name: Verificar mensagens do Telegram
         env:
